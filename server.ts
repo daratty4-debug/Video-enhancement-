@@ -859,7 +859,60 @@ async function createServer() {
     });
   });
 
-  // Supports Range requests + repeated clicks so 13+ minute MP4s stream straight to disk with 0 browser RAM
+  // Chunked byte-slice endpoint (max 16 MB per HTTP response) so downloads NEVER hit Cloud Run's 32 MB proxy cap
+  app.get("/api/export-job/:id/chunk", (req: Request, res: Response) => {
+    const id = String(req.params.id || "");
+    const job = enhanceJobs.get(id);
+    if (!job || job.status !== "done" || !fs.existsSync(job.outputPath)) {
+      res.status(404).json({ error: "Exported video is not ready or has expired." });
+      return;
+    }
+
+    let totalSize = 0;
+    try {
+      totalSize = fs.statSync(job.outputPath).size;
+    } catch {
+      res.status(404).json({ error: "Exported video file is unavailable." });
+      return;
+    }
+
+    const rawOffset = Number(req.query.offset ?? 0);
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+    const rawLen = Number(req.query.length ?? 4 * 1024 * 1024);
+    const length = Number.isFinite(rawLen) && rawLen > 0
+      ? Math.min(16 * 1024 * 1024, Math.floor(rawLen))
+      : 4 * 1024 * 1024;
+
+    if (offset >= totalSize) {
+      res.status(416).json({ error: "Requested offset exceeds exported file size." });
+      return;
+    }
+
+    job.createdAt = Date.now();
+    const end = Math.min(totalSize - 1, offset + length - 1);
+    const chunkLen = end - offset + 1;
+
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Length", String(chunkLen));
+    res.setHeader("X-Total-Size", String(totalSize));
+    res.setHeader("Cache-Control", "no-store");
+
+    const stream = fs.createReadStream(job.outputPath, { start: offset, end });
+    stream.on("error", (err) => {
+      console.error("Chunk read error:", err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: "Failed to read exported video chunk." });
+      } else {
+        res.destroy();
+      }
+    });
+    res.on("close", () => {
+      stream.destroy();
+    });
+    stream.pipe(res);
+  });
+
+  // Supports Range requests + repeated clicks so MP4s stream safely with explicit error handling
   app.get("/api/export-job/:id/download", (req: Request, res: Response) => {
     const id = String(req.params.id || "");
     const job = enhanceJobs.get(id);
@@ -867,6 +920,15 @@ async function createServer() {
       res.status(404).json({ error: "Exported video is not ready or has expired." });
       return;
     }
+
+    let totalSize = 0;
+    try {
+      totalSize = fs.statSync(job.outputPath).size;
+    } catch {
+      res.status(404).json({ error: "Exported video file is unavailable." });
+      return;
+    }
+
     // Refresh timestamp so active downloads are never swept mid-transfer
     job.createdAt = Date.now();
     const rawName = typeof req.query.name === "string" ? req.query.name : `clarivid-${job.height}p.mp4`;
@@ -874,8 +936,47 @@ async function createServer() {
 
     res.setHeader("Content-Type", "video/mp4");
     res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+    res.setHeader("Accept-Ranges", "bytes");
     res.setHeader("Cache-Control", "no-store");
-    res.sendFile(job.outputPath);
+
+    const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+    let start = 0;
+    let end = totalSize - 1;
+    let isPartial = false;
+
+    if (rangeHeader) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (m) {
+        const s = m[1] ? Number(m[1]) : 0;
+        const e = m[2] ? Number(m[2]) : totalSize - 1;
+        if (Number.isFinite(s) && Number.isFinite(e) && s >= 0 && s <= e && s < totalSize) {
+          start = s;
+          end = Math.min(totalSize - 1, e);
+          isPartial = true;
+        }
+      }
+    }
+
+    const contentLen = Math.max(0, end - start + 1);
+    if (isPartial) {
+      res.status(206);
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+    }
+    res.setHeader("Content-Length", String(contentLen));
+
+    const stream = fs.createReadStream(job.outputPath, { start, end });
+    stream.on("error", (err) => {
+      console.error("Download stream error:", err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: "Failed to stream enhanced MP4." });
+      } else {
+        res.destroy();
+      }
+    });
+    res.on("close", () => {
+      stream.destroy();
+    });
+    stream.pipe(res);
   });
 
   app.delete("/api/export-job/:id", (req: Request, res: Response) => {

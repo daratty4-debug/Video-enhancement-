@@ -394,11 +394,115 @@ async function waitForJobCompletion(options: {
   }
 }
 
+async function downloadBlobInChunks(
+  jobId: string,
+  totalBytes: number,
+  totalSec: number,
+  onProgress: (info: ExportProgress) => void,
+  signal: AbortSignal,
+): Promise<Blob> {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+    throw new Error("Enhanced video download was empty.");
+  }
+
+  let chunkSize = 4 * 1024 * 1024; // 4 MB stays far below Cloud Run's 32 MB response cap
+  let offset = 0;
+  const parts: Blob[] = [];
+  const totalMb = Math.max(1, Math.round(totalBytes / (1024 * 1024)));
+
+  while (offset < totalBytes) {
+    if (signal.aborted) {
+      throw new DOMException("Export cancelled by user", "AbortError");
+    }
+
+    let fetched = false;
+    let attempt = 0;
+    let lastErr: Error | null = null;
+
+    while (attempt < 6 && !fetched) {
+      attempt++;
+      const length = Math.min(chunkSize, totalBytes - offset);
+      const pct = 95 + (4 * offset) / totalBytes;
+      const doneMb = Math.round(offset / (1024 * 1024));
+      onProgress({
+        progress: pct,
+        elapsedSec: totalSec,
+        totalSec,
+        stage:
+          totalBytes > 6 * 1024 * 1024
+            ? `Downloading MP4 (${doneMb} / ${totalMb} MB)...`
+            : "Preparing MP4 download...",
+      });
+
+      try {
+        const resp = await fetch(
+          `/api/export-job/${jobId}/chunk?offset=${offset}&length=${length}`,
+          { signal },
+        );
+
+        if (resp.ok) {
+          const partBlob = await resp.blob();
+          if (partBlob.size === 0) {
+            throw new Error("Received empty MP4 chunk.");
+          }
+          parts.push(partBlob);
+          offset += partBlob.size;
+          fetched = true;
+          lastErr = null;
+          break;
+        }
+
+        if ((resp.status === 500 || resp.status === 413) && chunkSize > 1024 * 1024) {
+          chunkSize = Math.max(1024 * 1024, Math.floor(chunkSize / 2));
+          attempt--;
+          continue;
+        }
+
+        const errMsg = await parseErrorMessage(resp, "Could not download enhanced MP4");
+        if (
+          resp.status === 429 ||
+          resp.status === 408 ||
+          resp.status === 500 ||
+          resp.status === 502 ||
+          resp.status === 503 ||
+          resp.status === 504
+        ) {
+          lastErr = new Error(errMsg);
+          if (attempt < 6) {
+            await sleepWithAbort(parseRetryAfterMs(resp, attempt), signal);
+          }
+          continue;
+        }
+
+        throw new Error(errMsg);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") throw err;
+        lastErr = err instanceof Error ? err : new Error("Download interrupted");
+        if (lastErr.message.includes("(HTTP 404") || lastErr.message.includes("(HTTP 400")) {
+          throw lastErr;
+        }
+        if (attempt < 6) {
+          await sleepWithAbort(1200 * attempt, signal);
+        }
+      }
+    }
+
+    if (!fetched) {
+      throw lastErr ?? new Error("Could not download enhanced MP4.");
+    }
+  }
+
+  const finalBlob = new Blob(parts, { type: "video/mp4" });
+  if (finalBlob.size === 0) {
+    throw new Error("Enhanced video download was empty.");
+  }
+  return finalBlob;
+}
+
 /**
  * FAST SINGLE-PASS DIRECT EXPORT for uploaded videos:
- * Supports 13+ minute clips (up to 2 GB) via 4 MB retry-safe chunks, SSE live progress
- * (zero HTTP 429s), single-pass Lanczos + CAS sharpening with lossless audio copy,
- * and zero-RAM native streaming download for large files.
+ * Supports 13+ minute clips (up to 2 GB) via 4 MB retry-safe chunk upload & download,
+ * SSE live progress (zero HTTP 429s), and single-pass Lanczos + CAS sharpening with lossless audio copy.
  */
 async function exportUploadedVideoDirect(options: {
   source: MediaSource;
@@ -487,10 +591,10 @@ async function exportUploadedVideoDirect(options: {
     const downloadFileName = `${source.name.replace(/\.[^.]+$/, "")}-${finalHeight}p.mp4`;
     const serverDownloadUrl = `/api/export-job/${jobId}/download?name=${encodeURIComponent(downloadFileName)}`;
 
-    // For large exports (> 80 MB, such as 13+ minute videos), avoid loading hundreds of MB
-    // into browser JS Blob memory — stream directly via native browser download URL instead!
-    const MAX_IN_MEMORY_BLOB_BYTES = 80 * 1024 * 1024;
-    if (doneSnapshot.size > MAX_IN_MEMORY_BLOB_BYTES) {
+    // Step 4: Download in retry-safe 4 MB chunks (bypasses Cloud Run's 32 MB single-response limit)
+    // Keeping parts as Blob slices stores data off the JS heap so mobile/desktop handle large files smoothly.
+    const MAX_CHUNKED_BLOB_BYTES = 500 * 1024 * 1024;
+    if (doneSnapshot.size > MAX_CHUNKED_BLOB_BYTES) {
       onProgress({
         progress: 100,
         elapsedSec: effectiveTotalSec,
@@ -509,23 +613,13 @@ async function exportUploadedVideoDirect(options: {
       };
     }
 
-    // For smaller exports (<= 80 MB): pull blob into memory for instant offline repeat downloads
-    onProgress({
-      progress: 96,
-      elapsedSec: effectiveTotalSec,
-      totalSec: effectiveTotalSec,
-      stage: "Preparing MP4 download...",
-    });
-
-    const dlResp = await fetch(serverDownloadUrl, { signal });
-    if (!dlResp.ok) {
-      throw new Error(await parseErrorMessage(dlResp, "Could not download enhanced MP4"));
-    }
-
-    const finalBlob = await dlResp.blob();
-    if (finalBlob.size === 0) {
-      throw new Error("Enhanced video download was empty.");
-    }
+    const finalBlob = await downloadBlobInChunks(
+      jobId,
+      doneSnapshot.size,
+      effectiveTotalSec,
+      onProgress,
+      signal,
+    );
 
     // Free temp file on server since it's now safely in browser Blob URL
     fetch(`/api/export-job/${jobId}`, { method: "DELETE" }).catch(() => {});
