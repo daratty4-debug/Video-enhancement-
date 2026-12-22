@@ -334,12 +334,12 @@ export const SAMPLE_SCENES: SampleScene[] = [
 ];
 
 export const DEFAULT_PARAMS: EnhancementParams = {
-  denoiseLuma: 54,
-  denoiseChroma: 68,
-  temporalStrength: 42,
-  sharpness: 68,
-  detailRecovery: 58,
-  deband: 38,
+  denoiseLuma: 34,
+  denoiseChroma: 42,
+  temporalStrength: 30,
+  sharpness: 58,
+  detailRecovery: 50,
+  deband: 24,
 };
 
 export function formatTimecode(seconds: number, fps = 30): string {

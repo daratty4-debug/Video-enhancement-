@@ -117,6 +117,40 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  userSignal: AbortSignal,
+): Promise<Response> {
+  if (userSignal.aborted) {
+    throw new DOMException("Export cancelled by user", "AbortError");
+  }
+  const reqCtrl = new AbortController();
+  let timedOut = false;
+  const onUserAbort = () => reqCtrl.abort();
+  userSignal.addEventListener("abort", onUserAbort, { once: true });
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    reqCtrl.abort();
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, { ...init, signal: reqCtrl.signal });
+  } catch (err) {
+    if (userSignal.aborted) {
+      throw new DOMException("Export cancelled by user", "AbortError");
+    }
+    if (timedOut) {
+      throw new Error("Network request timed out");
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    userSignal.removeEventListener("abort", onUserAbort);
+  }
+}
+
 async function uploadBlobInChunks(
   endpoint: string,
   blob: Blob,
@@ -127,7 +161,7 @@ async function uploadBlobInChunks(
   onProgress: (info: ExportProgress) => void,
   signal: AbortSignal,
 ): Promise<void> {
-  let chunkSize = 4 * 1024 * 1024; // 4 MB keeps HTTP request counts low for 13+ min videos
+  let chunkSize = 4 * 1024 * 1024; // 4 MB is universally proxy-safe on mobile & Cloud Run
   let offset = 0;
   const totalBytes = blob.size;
   const totalMb = (totalBytes / (1024 * 1024)).toFixed(0);
@@ -159,12 +193,16 @@ async function uploadBlobInChunks(
       });
 
       try {
-        const resp = await fetch(`${endpoint}?chunked=1&offset=${offset}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/octet-stream" },
-          body: chunk,
+        const resp = await fetchWithTimeout(
+          `${endpoint}?chunked=1&offset=${offset}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: chunk,
+          },
+          35_000,
           signal,
-        });
+        );
 
         if (resp.ok) {
           offset = end;
@@ -173,8 +211,8 @@ async function uploadBlobInChunks(
           break;
         }
 
-        // If reverse proxy rejects 4 MB body size, automatically shrink chunk size & retry
-        if (resp.status === 413 && chunkSize > 1024 * 1024) {
+        // If reverse proxy rejects body size, automatically shrink chunk size & retry
+        if ((resp.status === 413 || resp.status === 502) && chunkSize > 1024 * 1024) {
           chunkSize = Math.max(1024 * 1024, Math.floor(chunkSize / 2));
           attempt--;
           continue;
@@ -213,8 +251,12 @@ async function uploadBlobInChunks(
         ) {
           throw lastErr;
         }
+        // Shrink chunk on mobile socket reset/timeout so next attempt clears easily
+        if (chunkSize > 1024 * 1024) {
+          chunkSize = Math.max(1024 * 1024, Math.floor(chunkSize / 2));
+        }
         if (attempt < 6) {
-          await sleepWithAbort(1500 * attempt, signal);
+          await sleepWithAbort(1200 * attempt, signal);
         }
       }
     }
@@ -223,9 +265,8 @@ async function uploadBlobInChunks(
       throw lastErr ?? new Error(`Failed to upload ${label.toLowerCase()}.`);
     }
 
-    // Gentle pacing on multi-chunk uploads so proxy rate limiters never trigger
-    if (offset < totalBytes && totalBytes > 16 * 1024 * 1024) {
-      await sleepWithAbort(40, signal);
+    if (offset < totalBytes && totalBytes > 64 * 1024 * 1024) {
+      await sleepWithAbort(20, signal);
     }
   }
 }
@@ -268,7 +309,7 @@ async function waitForJobCompletion(options: {
     });
   };
 
-  // Phase 1: Single persistent SSE connection (zero polling overhead)
+  // Phase 1: Single persistent SSE connection with 4.5s initial / 6s stall watchdog
   if (typeof EventSource !== "undefined") {
     const sseResult = await new Promise<JobSnapshot | null>((resolve, reject) => {
       if (signal.aborted) {
@@ -278,10 +319,23 @@ async function waitForJobCompletion(options: {
 
       const es = new EventSource(`/api/export-job/${jobId}/events`);
       let settled = false;
+      let stallTimer = 0;
 
       const cleanup = () => {
+        window.clearTimeout(stallTimer);
         signal.removeEventListener("abort", onAbort);
         es.close();
+      };
+
+      const resetWatchdog = (ms: number) => {
+        window.clearTimeout(stallTimer);
+        stallTimer = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          // Proxy buffered or stalled SSE — switch immediately to resilient status polling
+          resolve(null);
+        }, ms);
       };
 
       const onAbort = () => {
@@ -292,8 +346,11 @@ async function waitForJobCompletion(options: {
       };
       signal.addEventListener("abort", onAbort, { once: true });
 
+      resetWatchdog(4500);
+
       es.onmessage = (ev) => {
         if (settled) return;
+        resetWatchdog(6000);
         try {
           const data = JSON.parse(ev.data) as JobSnapshot;
           if (data.width) latestWidth = data.width;
@@ -332,14 +389,12 @@ async function waitForJobCompletion(options: {
   }
 
   // Phase 2: Resilient gentle polling fallback (never crashes on 429 / 502 / 503 / network blip)
-  let pollIntervalMs = 3000;
+  let pollIntervalMs = 2000;
   let notFoundStreak = 0;
 
   while (true) {
-    await sleepWithAbort(pollIntervalMs, signal);
-
     try {
-      const resp = await fetch(`/api/export-job/${jobId}/status`, { signal });
+      const resp = await fetchWithTimeout(`/api/export-job/${jobId}/status`, {}, 12_000, signal);
 
       if (resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504) {
         pollIntervalMs = Math.min(15000, Math.max(parseRetryAfterMs(resp, 2), pollIntervalMs * 1.5));
@@ -389,8 +444,10 @@ async function waitForJobCompletion(options: {
         throw err;
       }
       // Transient network interruption (e.g., phone screen sleep/wake) — back off and keep tracking
-      pollIntervalMs = Math.min(15000, pollIntervalMs + 2000);
+      pollIntervalMs = Math.min(12000, pollIntervalMs + 1500);
     }
+
+    await sleepWithAbort(pollIntervalMs, signal);
   }
 }
 
@@ -405,7 +462,7 @@ async function downloadBlobInChunks(
     throw new Error("Enhanced video download was empty.");
   }
 
-  let chunkSize = 4 * 1024 * 1024; // 4 MB stays far below Cloud Run's 32 MB response cap
+  let chunkSize = 4 * 1024 * 1024; // 4 MB avoids proxy limits while keeping transfer fast
   let offset = 0;
   const parts: Blob[] = [];
   const totalMb = Math.max(1, Math.round(totalBytes / (1024 * 1024)));
@@ -435,9 +492,11 @@ async function downloadBlobInChunks(
       });
 
       try {
-        const resp = await fetch(
+        const resp = await fetchWithTimeout(
           `/api/export-job/${jobId}/chunk?offset=${offset}&length=${length}`,
-          { signal },
+          {},
+          35_000,
+          signal,
         );
 
         if (resp.ok) {
@@ -480,6 +539,9 @@ async function downloadBlobInChunks(
         lastErr = err instanceof Error ? err : new Error("Download interrupted");
         if (lastErr.message.includes("(HTTP 404") || lastErr.message.includes("(HTTP 400")) {
           throw lastErr;
+        }
+        if (chunkSize > 1024 * 1024) {
+          chunkSize = Math.max(1024 * 1024, Math.floor(chunkSize / 2));
         }
         if (attempt < 6) {
           await sleepWithAbort(1200 * attempt, signal);
@@ -557,12 +619,16 @@ async function exportUploadedVideoDirect(options: {
       stage: `Starting ${RESOLUTION_SPECS[targetKey].shortLabel} enhancement...`,
     });
 
-    const startResp = await fetch(`/api/export-job/${jobId}/enhance`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ targetKey, params }),
+    const startResp = await fetchWithTimeout(
+      `/api/export-job/${jobId}/enhance`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetKey, params, durationSec: source.durationSec }),
+      },
+      25_000,
       signal,
-    });
+    );
     if (!startResp.ok) {
       throw new Error(await parseErrorMessage(startResp, "Could not start enhancement"));
     }
@@ -741,16 +807,23 @@ async function exportSampleClip(options: {
 
     await new Promise<void>((resolve) => {
       let rafId = 0;
-      const step = (now: number) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        cancelAnimationFrame(rafId);
+        window.clearInterval(fallbackTimer);
+        resolve();
+      };
+      const tick = (now: number) => {
+        if (done) return;
         if (signal.aborted) {
-          cancelAnimationFrame(rafId);
-          resolve();
+          finish();
           return;
         }
         const elapsed = (performance.now() - startWall) / 1000;
         if (elapsed >= totalSec) {
-          cancelAnimationFrame(rafId);
-          resolve();
+          finish();
           return;
         }
         if (now - lastDraw >= minFrameMs - 2) {
@@ -770,8 +843,13 @@ async function exportSampleClip(options: {
             stage: "Rendering enhanced sample...",
           });
         }
-        rafId = requestAnimationFrame(step);
       };
+      const step = (now: number) => {
+        tick(now);
+        if (!done) rafId = requestAnimationFrame(step);
+      };
+      // Fallback interval keeps sample render moving if requestAnimationFrame is throttled in background/iframe
+      const fallbackTimer = window.setInterval(() => tick(performance.now()), minFrameMs);
       rafId = requestAnimationFrame(step);
     });
 
@@ -781,7 +859,15 @@ async function exportSampleClip(options: {
     }
     if (recorder.state !== "inactive") recorder.stop();
 
-    let finalBlob = await recordedPromise;
+    let finalBlob = await Promise.race([
+      recordedPromise,
+      new Promise<Blob>((_, reject) =>
+        window.setTimeout(
+          () => reject(new Error("Browser recorder timed out. Upload your own video for reliable server export.")),
+          8000,
+        ),
+      ),
+    ]);
     if (finalBlob.size === 0) {
       throw new Error("Encoded video was empty. Please try again.");
     }
