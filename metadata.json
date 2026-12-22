@@ -1,0 +1,6 @@
+{
+  "name": "Clarivid",
+  "description": "Real-time AI video upscaling up to 4K and GPU-accelerated noise reduction studio with drag-and-drop comparison.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
